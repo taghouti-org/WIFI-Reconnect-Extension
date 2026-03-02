@@ -68,7 +68,7 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         this._ssidList = [];
 
         this._icon = new St.Icon({
-            icon_name:   'network-wireless-symbolic',
+            icon_name:   'emblem-synchronizing-symbolic',
             style_class: 'system-status-icon',
         });
         this.add_child(this._icon);
@@ -234,14 +234,15 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         let current = await this._getCurrentSSIDandConnection();
 
         // Accept either a match by connection profile name OR SSID
+
         if (current.connection === target || current.ssid === target) {
             this._updateStatus(`✅ Connected to ${target}`);
-            this._icon.icon_name = 'network-wireless-symbolic';
+            this._icon.icon_name = 'emblem-synchronizing-symbolic';
             return;
         }
 
         this._updateStatus(`⚡ Reconnecting to ${target}…`);
-        this._icon.icon_name = 'network-wireless-acquiring-symbolic';
+        this._icon.icon_name = 'view-refresh-symbolic';
 
         if (this._settings.get_boolean('show-notifications'))
             this._notify('WiFi Auto Reconnect', `Attempting to connect to "${target}"…`);
@@ -253,19 +254,19 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
             let newCurrent = await this._getCurrentSSIDandConnection();
             if (newCurrent.connection === target || newCurrent.ssid === target) {
                 this._updateStatus(`✅ Connected to ${target}`);
-                this._icon.icon_name = 'network-wireless-symbolic';
+                this._icon.icon_name = 'emblem-synchronizing-symbolic';
                 if (this._settings.get_boolean('show-notifications'))
                     this._notify('WiFi Auto Reconnect', `Connected to "${target}".`);
             } else {
                 this._updateStatus(`❌ Failed to connect to ${target}`);
-                this._icon.icon_name = 'network-wireless-no-route-symbolic';
+                this._icon.icon_name = 'dialog-error-symbolic';
                 if (this._settings.get_boolean('show-notifications'))
                     this._notify('WiFi Auto Reconnect', `Failed to connect to "${target}".`);
             }
         } catch (e) {
             console.error('WiFiReconnect: nmcli up failed', e);
             this._updateStatus(`❌ Error connecting`);
-            this._icon.icon_name = 'network-wireless-no-route-symbolic';
+            this._icon.icon_name = 'dialog-error-symbolic';
         }
     }
 
