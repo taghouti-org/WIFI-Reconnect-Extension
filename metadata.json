@@ -4,5 +4,6 @@
   "uuid": "wifi-reconnect@extension",
   "version": 1,
   "shell-version": ["45", "46", "47", "48"],
-  "url": ""
+  "url": "https://github.com/taghouti-org/WIFI-Reconnect-Extension",
+  "settings-schema": "org.gnome.shell.extensions.wifi-reconnect"
 }
