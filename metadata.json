@@ -1,0 +1,8 @@
+{
+  "name": "WiFi Auto Reconnect",
+  "description": "Automatically reconnects to a selected WiFi network at configurable intervals.",
+  "uuid": "wifi-reconnect@extension",
+  "version": 1,
+  "shell-version": ["45", "46", "47", "48"],
+  "url": ""
+}

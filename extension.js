@@ -1,0 +1,319 @@
+/**
+ * WiFi Auto Reconnect - GNOME Shell Extension
+ * UUID: wifi-reconnect@extension
+ *
+ * Automatically checks and reconnects to a specified WiFi network
+ * using NetworkManager (nmcli). Works on both Xorg and Wayland.
+ */
+
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import GObject from 'gi://GObject';
+import St from 'gi://St';
+
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+
+// ──────────────────────────────────────────────
+// Helper: run a command async and return stdout
+// ──────────────────────────────────────────────
+function execCommand(argv) {
+    return new Promise((resolve, reject) => {
+        try {
+            let [, pid, stdin, stdout, stderr] = GLib.spawn_async_with_pipes(
+                null, argv, null,
+                GLib.SpawnFlags.SEARCH_PATH | GLib.SpawnFlags.DO_NOT_REAP_CHILD,
+                null
+            );
+
+            let stdoutStream = new Gio.DataInputStream({
+                base_stream: new Gio.UnixInputStream({ fd: stdout, close_fd: true })
+            });
+            new Gio.UnixOutputStream({ fd: stdin,  close_fd: true }).close(null);
+            new Gio.UnixInputStream ({ fd: stderr, close_fd: true }).close(null);
+
+            let outData = '';
+            function readOut() {
+                stdoutStream.read_line_async(GLib.PRIORITY_DEFAULT, null, (src, res) => {
+                    try {
+                        let [line] = src.read_line_finish_utf8(res);
+                        if (line !== null) { outData += line + '\n'; readOut(); }
+                        else               { resolve(outData.trim()); }
+                    } catch (_) { resolve(outData.trim()); }
+                });
+            }
+            readOut();
+
+            GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, () => GLib.spawn_close_pid(pid));
+        } catch (e) {
+            reject(e);
+        }
+    });
+}
+
+// ──────────────────────────────────────────────
+// WiFiReconnectIndicator — panel button + menu
+// GObject.registerClass is REQUIRED for GNOME 45+
+// ──────────────────────────────────────────────
+const WiFiReconnectIndicator = GObject.registerClass(
+class WiFiReconnectIndicator extends PanelMenu.Button {
+
+    _init(settings) {
+        super._init(0.0, 'WiFi Auto Reconnect');
+
+        this._settings = settings;
+        this._timer    = null;
+        this._ssidList = [];
+
+        this._icon = new St.Icon({
+            icon_name:   'network-wireless-symbolic',
+            style_class: 'system-status-icon',
+        });
+        this.add_child(this._icon);
+
+        this._buildMenu();
+        this._startTimer();
+    }
+
+    _buildMenu() {
+        this.menu.removeAll();
+
+        let titleItem = new PopupMenu.PopupMenuItem('📶  WiFi Auto Reconnect', { reactive: false });
+        titleItem.label.style = 'font-weight: bold;';
+        this.menu.addMenuItem(titleItem);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this._statusItem = new PopupMenu.PopupMenuItem('Status: Idle', { reactive: false });
+        this.menu.addMenuItem(this._statusItem);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        let ssidLabel = new PopupMenu.PopupMenuItem('Target Network (SSID):', { reactive: false });
+        ssidLabel.label.style = 'font-size: 0.85em; color: #aaaaaa;';
+        this.menu.addMenuItem(ssidLabel);
+
+        this._ssidSubMenu = new PopupMenu.PopupSubMenuMenuItem('Loading SSIDs…');
+        this.menu.addMenuItem(this._ssidSubMenu);
+
+        let intervalLabel = new PopupMenu.PopupMenuItem('Check Interval:', { reactive: false });
+        intervalLabel.label.style = 'font-size: 0.85em; color: #aaaaaa;';
+        this.menu.addMenuItem(intervalLabel);
+
+        this._intervalSubMenu = new PopupMenu.PopupSubMenuMenuItem(
+            `Every ${this._settings.get_int('check-interval')}s`
+        );
+        this.menu.addMenuItem(this._intervalSubMenu);
+
+        const intervals = [
+            { label: 'Every 10 seconds', value: 10  },
+            { label: 'Every 30 seconds', value: 30  },
+            { label: 'Every 60 seconds', value: 60  },
+            { label: 'Every 2 minutes',  value: 120 },
+            { label: 'Every 5 minutes',  value: 300 },
+        ];
+        for (let opt of intervals) {
+            let item = new PopupMenu.PopupMenuItem(opt.label);
+            item.connect('activate', () => {
+                this._settings.set_int('check-interval', opt.value);
+                this._intervalSubMenu.label.text = opt.label;
+                this._restartTimer();
+            });
+            this._intervalSubMenu.menu.addMenuItem(item);
+        }
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        this._notifToggle = new PopupMenu.PopupSwitchMenuItem(
+            'Show Notifications',
+            this._settings.get_boolean('show-notifications')
+        );
+        this._notifToggle.connect('toggled', (item) => {
+            this._settings.set_boolean('show-notifications', item.state);
+        });
+        this.menu.addMenuItem(this._notifToggle);
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        let refreshItem = new PopupMenu.PopupMenuItem('🔄  Refresh SSID List');
+        refreshItem.connect('activate', () => this._loadSSIDs());
+        this.menu.addMenuItem(refreshItem);
+
+        let connectNowItem = new PopupMenu.PopupMenuItem('⚡  Connect Now');
+        connectNowItem.connect('activate', () => this._checkAndReconnect());
+        this.menu.addMenuItem(connectNowItem);
+
+        this._loadSSIDs();
+    }
+
+    async _loadSSIDs() {
+        this._ssidSubMenu.label.text = 'Loading…';
+        this._ssidSubMenu.menu.removeAll();
+
+        try {
+            let output = await execCommand([
+                'nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show'
+            ]);
+
+            this._ssidList = [];
+            for (let line of output.split('\n')) {
+                // Find first unescaped colon as delimiter
+                let idx = line.search(/(?<!\\):/);
+                if (idx === -1) continue;
+                let name = line.slice(0, idx).replace(/\\:/g, ':');
+                let type = line.slice(idx + 1);
+                if (type.includes('wireless'))
+                    this._ssidList.push(name);
+            }
+
+            let currentTarget = this._settings.get_string('target-ssid');
+
+            if (this._ssidList.length === 0) {
+                this._ssidSubMenu.menu.addMenuItem(
+                    new PopupMenu.PopupMenuItem('No saved WiFi networks', { reactive: false })
+                );
+                this._ssidSubMenu.label.text = 'No networks found';
+                return;
+            }
+
+            for (let ssid of this._ssidList) {
+                let item = new PopupMenu.PopupMenuItem(ssid);
+                if (ssid === currentTarget)
+                    item.setOrnament(PopupMenu.Ornament.DOT);
+
+                item.connect('activate', () => {
+                    this._settings.set_string('target-ssid', ssid);
+                    this._ssidSubMenu.menu._getMenuItems().forEach(i =>
+                        i.setOrnament(PopupMenu.Ornament.NONE));
+                    item.setOrnament(PopupMenu.Ornament.DOT);
+                    this._ssidSubMenu.label.text = ssid;
+                    this._updateStatus(`Target set: ${ssid}`);
+                });
+                this._ssidSubMenu.menu.addMenuItem(item);
+            }
+
+            this._ssidSubMenu.label.text = currentTarget || 'Select a network…';
+        } catch (e) {
+            console.error('WiFiReconnect: Failed to load SSIDs', e);
+            this._ssidSubMenu.label.text = 'Error loading SSIDs';
+        }
+    }
+
+    async _getCurrentSSID() {
+        try {
+            let output = await execCommand([
+                'nmcli', '-t', '-f', 'ACTIVE,CONNECTION', 'dev', 'wifi'
+            ]);
+            for (let line of output.split('\n')) {
+                // Find first unescaped colon
+                let idx = line.search(/(?<!\\):/);
+                if (idx === -1) continue;
+                let active = line.slice(0, idx);
+                let conn   = line.slice(idx + 1).replace(/\\:/g, ':').trim();
+                if (active === 'yes') return conn;
+            }
+        } catch (e) {
+            console.error('WiFiReconnect: Failed to get current SSID', e);
+        }
+        return '';
+    }
+
+    async _checkAndReconnect() {
+        let target = this._settings.get_string('target-ssid');
+        if (!target) {
+            this._updateStatus('No target SSID selected');
+            return;
+        }
+
+        let current = await this._getCurrentSSID();
+
+        if (current === target) {
+            this._updateStatus(`✅ Connected to ${target}`);
+            this._icon.icon_name = 'network-wireless-symbolic';
+            return;
+        }
+
+        this._updateStatus(`⚡ Reconnecting to ${target}…`);
+        this._icon.icon_name = 'network-wireless-acquiring-symbolic';
+
+        if (this._settings.get_boolean('show-notifications'))
+            this._notify('WiFi Auto Reconnect', `Attempting to connect to "${target}"…`);
+
+        try {
+            await execCommand(['nmcli', 'connection', 'up', target]);
+            let newCurrent = await this._getCurrentSSID();
+            if (newCurrent === target) {
+                this._updateStatus(`✅ Connected to ${target}`);
+                this._icon.icon_name = 'network-wireless-symbolic';
+                if (this._settings.get_boolean('show-notifications'))
+                    this._notify('WiFi Auto Reconnect', `Connected to "${target}".`);
+            } else {
+                this._updateStatus(`❌ Failed to connect to ${target}`);
+                this._icon.icon_name = 'network-wireless-no-route-symbolic';
+                if (this._settings.get_boolean('show-notifications'))
+                    this._notify('WiFi Auto Reconnect', `Failed to connect to "${target}".`);
+            }
+        } catch (e) {
+            console.error('WiFiReconnect: nmcli up failed', e);
+            this._updateStatus(`❌ Error connecting`);
+            this._icon.icon_name = 'network-wireless-no-route-symbolic';
+        }
+    }
+
+    _updateStatus(text) {
+        let time = new Date().toLocaleTimeString([], {
+            hour: '2-digit', minute: '2-digit', second: '2-digit'
+        });
+        this._statusItem.label.text = `${text}  [${time}]`;
+    }
+
+    _notify(title, body) {
+        try { Main.notify(title, body); } catch (_) {}
+    }
+
+    _startTimer() {
+        this._stopTimer();
+        let interval = this._settings.get_int('check-interval');
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
+            this._checkAndReconnect();
+            return GLib.SOURCE_CONTINUE;
+        });
+        this._checkAndReconnect();
+    }
+
+    _stopTimer() {
+        if (this._timer !== null) {
+            GLib.Source.remove(this._timer);
+            this._timer = null;
+        }
+    }
+
+    _restartTimer() {
+        this._stopTimer();
+        this._startTimer();
+    }
+
+    destroy() {
+        this._stopTimer();
+        super.destroy();
+    }
+}); // end GObject.registerClass
+
+// ──────────────────────────────────────────────
+// Extension entry point
+// ──────────────────────────────────────────────
+export default class WiFiReconnectExtension extends Extension {
+    enable() {
+        this._settings  = this.getSettings('org.gnome.shell.extensions.wifi-reconnect');
+        this._indicator = new WiFiReconnectIndicator(this._settings);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
+    }
+
+    disable() {
+        if (this._indicator) {
+            this._indicator.destroy();
+            this._indicator = null;
+        }
+        this._settings = null;
+    }
+}
