@@ -199,17 +199,23 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         }
     }
 
-    // Returns {ssid, connection} where connection is the profile name
+    // Improved: Returns {ssid, connection} for the active WiFi connection using nmcli connection show --active
     async _getCurrentSSIDandConnection() {
         try {
+            // Get all active connections
             let output = await execCommand([
-                'nmcli', '-t', '-f', 'ACTIVE,SSID,CONNECTION', 'dev', 'wifi'
+                'nmcli', '-t', '-f', 'NAME,TYPE,DEVICE,STATE', 'connection', 'show', '--active'
             ]);
             for (let line of output.split('\n')) {
-                let parts = line.split(':');
-                if (parts[0] === 'yes') {
-                    // connection (profile name) may have been empty for some entries, so stay robust
-                    return { ssid: (parts[1] || '').trim(), connection: (parts[2] || '').trim() };
+                let [name, type, device, state] = line.split(':');
+                if (type === '802-11-wireless' && state === 'activated') {
+                    // Get SSID for this device
+                    let ssidOut = await execCommand([
+                        'nmcli', '-t', '-f', 'SSID', 'device', 'wifi', 'list', 'ifname', device
+                    ]);
+                    // The first SSID in the list is usually the connected one
+                    let ssid = ssidOut.split('\n')[0] || '';
+                    return { ssid: ssid.trim(), connection: (name || '').trim() };
                 }
             }
         } catch (e) {
