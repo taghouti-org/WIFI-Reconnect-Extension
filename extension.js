@@ -199,23 +199,23 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         }
     }
 
-    async _getCurrentSSID() {
+    // Returns {ssid, connection} where connection is the profile name
+    async _getCurrentSSIDandConnection() {
         try {
             let output = await execCommand([
-                'nmcli', '-t', '-f', 'ACTIVE,CONNECTION', 'dev', 'wifi'
+                'nmcli', '-t', '-f', 'ACTIVE,SSID,CONNECTION', 'dev', 'wifi'
             ]);
             for (let line of output.split('\n')) {
-                // Find first unescaped colon
-                let idx = line.search(/(?<!\\):/);
-                if (idx === -1) continue;
-                let active = line.slice(0, idx);
-                let conn   = line.slice(idx + 1).replace(/\\:/g, ':').trim();
-                if (active === 'yes') return conn;
+                let parts = line.split(':');
+                if (parts[0] === 'yes') {
+                    // connection (profile name) may have been empty for some entries, so stay robust
+                    return { ssid: (parts[1] || '').trim(), connection: (parts[2] || '').trim() };
+                }
             }
         } catch (e) {
-            console.error('WiFiReconnect: Failed to get current SSID', e);
+            console.error('WiFiReconnect: Failed to get current SSID/connection', e);
         }
-        return '';
+        return { ssid: '', connection: '' };
     }
 
     async _checkAndReconnect() {
@@ -225,9 +225,10 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
             return;
         }
 
-        let current = await this._getCurrentSSID();
+        let current = await this._getCurrentSSIDandConnection();
 
-        if (current === target) {
+        // Accept either a match by connection profile name OR SSID
+        if (current.connection === target || current.ssid === target) {
             this._updateStatus(`✅ Connected to ${target}`);
             this._icon.icon_name = 'network-wireless-symbolic';
             return;
@@ -241,8 +242,10 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
 
         try {
             await execCommand(['nmcli', 'connection', 'up', target]);
-            let newCurrent = await this._getCurrentSSID();
-            if (newCurrent === target) {
+            // Wait briefly for connection to complete before checking again
+            await new Promise(res => setTimeout(res, 2500));
+            let newCurrent = await this._getCurrentSSIDandConnection();
+            if (newCurrent.connection === target || newCurrent.ssid === target) {
                 this._updateStatus(`✅ Connected to ${target}`);
                 this._icon.icon_name = 'network-wireless-symbolic';
                 if (this._settings.get_boolean('show-notifications'))
