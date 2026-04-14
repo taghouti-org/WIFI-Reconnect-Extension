@@ -16,5 +16,15 @@
       <summary>Show Notifications</summary>
       <description>Whether to show notifications on connection attempts.</description>
     </key>
+    <key name="enabled" type="b">
+      <default>true</default>
+      <summary>Enable Auto Reconnect</summary>
+      <description>Whether the automatic WiFi reconnect monitoring is enabled.</description>
+    </key>
+    <key name="check-availability" type="b">
+      <default>true</default>
+      <summary>Check WiFi Availability</summary>
+      <description>When enabled, the extension will first check if the target WiFi network is visible before attempting to reconnect. If the network is not in range, no reconnect attempt is made.</description>
+    </key>
   </schema>
 </schemalist>

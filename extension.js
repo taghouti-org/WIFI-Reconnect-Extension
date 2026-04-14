@@ -74,7 +74,14 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         this.add_child(this._icon);
 
         this._buildMenu();
-        this._startTimer();
+
+        // Start timer only if enabled
+        if (this._settings.get_boolean('enabled')) {
+            this._startTimer();
+        } else {
+            this._updateStatus('⏸ Disabled');
+            this._icon.icon_name = 'media-playback-pause-symbolic';
+        }
     }
 
     _buildMenu() {
@@ -83,6 +90,31 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         let titleItem = new PopupMenu.PopupMenuItem('📶  WiFi Auto Reconnect', { reactive: false });
         titleItem.label.style = 'font-weight: bold;';
         this.menu.addMenuItem(titleItem);
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // ── Enable / Disable toggle ──
+        this._enableToggle = new PopupMenu.PopupSwitchMenuItem(
+            'Enable Auto Reconnect',
+            this._settings.get_boolean('enabled')
+        );
+        this._enableToggle.connect('toggled', (item) => {
+            this._settings.set_boolean('enabled', item.state);
+            if (item.state) {
+                this._startTimer();
+                this._updateStatus('▶ Enabled — monitoring…');
+                this._icon.icon_name = 'emblem-synchronizing-symbolic';
+                if (this._settings.get_boolean('show-notifications'))
+                    this._notify('WiFi Auto Reconnect', 'Auto reconnect enabled.');
+            } else {
+                this._stopTimer();
+                this._updateStatus('⏸ Disabled');
+                this._icon.icon_name = 'media-playback-pause-symbolic';
+                if (this._settings.get_boolean('show-notifications'))
+                    this._notify('WiFi Auto Reconnect', 'Auto reconnect disabled.');
+            }
+        });
+        this.menu.addMenuItem(this._enableToggle);
+
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this._statusItem = new PopupMenu.PopupMenuItem('Status: Idle', { reactive: false });
@@ -117,12 +149,23 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
             item.connect('activate', () => {
                 this._settings.set_int('check-interval', opt.value);
                 this._intervalSubMenu.label.text = opt.label;
-                this._restartTimer();
+                if (this._settings.get_boolean('enabled'))
+                    this._restartTimer();
             });
             this._intervalSubMenu.menu.addMenuItem(item);
         }
 
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+
+        // ── Check Availability toggle ──
+        this._availabilityToggle = new PopupMenu.PopupSwitchMenuItem(
+            'Only If WiFi In Range',
+            this._settings.get_boolean('check-availability')
+        );
+        this._availabilityToggle.connect('toggled', (item) => {
+            this._settings.set_boolean('check-availability', item.state);
+        });
+        this.menu.addMenuItem(this._availabilityToggle);
 
         this._notifToggle = new PopupMenu.PopupSwitchMenuItem(
             'Show Notifications',
@@ -224,12 +267,34 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         return { ssid: '', connection: '' };
     }
 
+    /**
+     * Check if the target WiFi network is currently visible / in range.
+     * Uses `nmcli -t -f SSID device wifi list` to scan nearby networks.
+     * Returns true if the target SSID appears in the scan results.
+     */
+    async _isWifiAvailable(targetSSID) {
+        try {
+            let output = await execCommand([
+                'nmcli', '-t', '-f', 'SSID', 'device', 'wifi', 'list', '--rescan', 'auto'
+            ]);
+            let visibleSSIDs = output.split('\n').map(s => s.trim()).filter(s => s.length > 0);
+            return visibleSSIDs.includes(targetSSID);
+        } catch (e) {
+            console.error('WiFiReconnect: Failed to scan WiFi networks', e);
+            // If we can't scan, assume it might be available to avoid blocking reconnect
+            return true;
+        }
+    }
+
     async _checkAndReconnect() {
         let target = this._settings.get_string('target-ssid');
         if (!target) {
             this._updateStatus('No target SSID selected');
             return;
         }
+
+        // If the extension is disabled, don't proceed (except when triggered manually via "Connect Now")
+        // Note: "Connect Now" button always calls this directly, so we allow it regardless
 
         let current = await this._getCurrentSSIDandConnection();
 
@@ -239,6 +304,19 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
             this._updateStatus(`✅ Connected to ${target}`);
             this._icon.icon_name = 'emblem-synchronizing-symbolic';
             return;
+        }
+
+        // ── Check WiFi availability if enabled ──
+        if (this._settings.get_boolean('check-availability')) {
+            this._updateStatus(`🔍 Scanning for ${target}…`);
+            let available = await this._isWifiAvailable(target);
+            if (!available) {
+                this._updateStatus(`📡 ${target} not in range — skipped`);
+                this._icon.icon_name = 'network-wireless-signal-none-symbolic';
+                if (this._settings.get_boolean('show-notifications'))
+                    this._notify('WiFi Auto Reconnect', `"${target}" is not in range. Skipping reconnect.`);
+                return;
+            }
         }
 
         this._updateStatus(`⚡ Reconnecting to ${target}…`);
@@ -285,7 +363,9 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         this._stopTimer();
         let interval = this._settings.get_int('check-interval');
         this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, interval, () => {
-            this._checkAndReconnect();
+            // Only run automatic checks if enabled
+            if (this._settings.get_boolean('enabled'))
+                this._checkAndReconnect();
             return GLib.SOURCE_CONTINUE;
         });
         this._checkAndReconnect();

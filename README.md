@@ -9,10 +9,12 @@ whenever you get disconnected. Works on both **Xorg** and **Wayland**.
 
 | Feature | Details |
 |---|---|
+| **Enable / Disable toggle** | Turn auto-reconnect on/off without uninstalling the extension |
 | **SSID dropdown** | Lists all saved WiFi networks from NetworkManager |
+| **Check WiFi availability** | Optionally scans for the target network before reconnecting — if it's not in range, no attempt is made |
 | **Interval options** | 10s / 30s / 60s / 2 min / 5 min |
 | **Status display** | Live status with timestamp in the panel menu |
-| **Panel icon** | Quick-access WiFi icon in the top bar |
+| **Panel icon** | Quick-access WiFi icon in the top bar (changes to reflect state) |
 | **Notifications** | Optional desktop notifications on connect attempts |
 | **Refresh button** | Re-scan saved networks without restarting |
 | **Connect Now** | Manually trigger a reconnect check instantly |
@@ -21,7 +23,7 @@ whenever you get disconnected. Works on both **Xorg** and **Wayland**.
 
 ## Requirements
 
-- GNOME Shell **45, 46, or 47**
+- GNOME Shell **45, 46, 47, or 48**
 - `nmcli` (NetworkManager command-line tool) — usually pre-installed
 - The WiFi network must already be **saved** in NetworkManager
 
@@ -66,26 +68,39 @@ glib-compile-schemas "$DEST/schemas/"
 ## Usage
 
 1. Click the **WiFi icon** (📶) in the top bar.
-2. Under **Target Network (SSID)**, select the network you want to auto-connect to.
-3. Under **Check Interval**, choose how often to check the connection.
-4. Toggle **Show Notifications** on/off as preferred.
-5. The extension will automatically reconnect whenever you drop off that network.
+2. Toggle **Enable Auto Reconnect** on/off to control monitoring.
+3. Under **Target Network (SSID)**, select the network you want to auto-connect to.
+4. Under **Check Interval**, choose how often to check the connection.
+5. Toggle **Only If WiFi In Range** to skip reconnect attempts when the target network isn't visible.
+6. Toggle **Show Notifications** on/off as preferred.
+7. The extension will automatically reconnect whenever you drop off that network.
+
+### Icon States
+
+| Icon | Meaning |
+|---|---|
+| 🔄 Sync icon | Monitoring active, connected |
+| ⏸ Pause icon | Auto reconnect is disabled |
+| 📡 No-signal icon | Target network not in range |
+| ❌ Error icon | Connection attempt failed |
 
 ---
 
 ## How It Works
 
-Every configured interval, the extension runs:
+Every configured interval, the extension:
 
-```
-nmcli -t -f ACTIVE,SSID dev wifi
-```
-
-If the active SSID doesn't match your target, it runs:
-
-```
-nmcli connection up <target-ssid>
-```
+1. **Checks if enabled** — if disabled, does nothing.
+2. **Checks current connection** — if already connected to the target, does nothing.
+3. **Checks availability** (if "Only If WiFi In Range" is on) — runs:
+   ```
+   nmcli -t -f SSID device wifi list --rescan auto
+   ```
+   If the target SSID is not visible, it skips the reconnect attempt.
+4. **Reconnects** — runs:
+   ```
+   nmcli connection up <target-ssid>
+   ```
 
 This uses your already-saved credentials — no passwords are stored by the extension.
 
@@ -96,16 +111,26 @@ This uses your already-saved credentials — no passwords are stored by the exte
 Settings are persisted via GSettings at:
 `/org/gnome/shell/extensions/wifi-reconnect/`
 
-| Key | Type | Default |
-|---|---|---|
-| `target-ssid` | string | `''` |
-| `check-interval` | int | `30` |
-| `show-notifications` | bool | `true` |
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `target-ssid` | string | `''` | Target WiFi network name |
+| `check-interval` | int | `30` | Check interval in seconds |
+| `show-notifications` | bool | `true` | Show desktop notifications |
+| `enabled` | bool | `true` | Enable/disable auto reconnect |
+| `check-availability` | bool | `true` | Check if WiFi is in range before reconnecting |
 
 You can also read/write them via CLI:
 ```bash
 gsettings --schemadir ~/.local/share/gnome-shell/extensions/wifi-reconnect@extension/schemas \
   set org.gnome.shell.extensions.wifi-reconnect target-ssid "MyNetwork"
+
+# Disable auto reconnect via CLI
+gsettings --schemadir ~/.local/share/gnome-shell/extensions/wifi-reconnect@extension/schemas \
+  set org.gnome.shell.extensions.wifi-reconnect enabled false
+
+# Toggle availability check off
+gsettings --schemadir ~/.local/share/gnome-shell/extensions/wifi-reconnect@extension/schemas \
+  set org.gnome.shell.extensions.wifi-reconnect check-availability false
 ```
 
 ---
@@ -132,3 +157,6 @@ Ensure `nmcli connection up <name>` works in your terminal. The connection profi
 
 **Schema errors on enable:**  
 Run `glib-compile-schemas ~/.local/share/gnome-shell/extensions/wifi-reconnect@extension/schemas/` again.
+
+**"Not in range" but the network should be visible:**  
+Try clicking **🔄 Refresh SSID List** or **⚡ Connect Now**. The availability scan uses `--rescan auto`, which may cache results for a few seconds.
