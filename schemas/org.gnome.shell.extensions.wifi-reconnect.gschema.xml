@@ -26,5 +26,15 @@
       <summary>Check WiFi Availability</summary>
       <description>When enabled, the extension will first check if the target WiFi network is visible before attempting to reconnect. If the network is not in range, no reconnect attempt is made.</description>
     </key>
+    <key name="auto-restart-nm" type="b">
+      <default>true</default>
+      <summary>Auto Restart WiFi Radio</summary>
+      <description>Automatically restart the WiFi radio (nmcli radio wifi off/on) after the failure threshold is reached.</description>
+    </key>
+    <key name="restart-threshold" type="i">
+      <default>3</default>
+      <summary>Restart Threshold</summary>
+      <description>Number of consecutive failed connection attempts (when the WiFi is in range) before restarting the WiFi radio. Minimum 1.</description>
+    </key>
   </schema>
 </schemalist>

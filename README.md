@@ -12,6 +12,7 @@ whenever you get disconnected. Works on both **Xorg** and **Wayland**.
 | **Enable / Disable toggle** | Turn auto-reconnect on/off without uninstalling the extension |
 | **SSID dropdown** | Lists all saved WiFi networks from NetworkManager |
 | **Check WiFi availability** | Optionally scans for the target network before reconnecting — if it's not in range, no attempt is made |
+| **Auto restart WiFi radio** | After N consecutive failures (configurable), cycles the WiFi radio off/on to clear stuck NM state |
 | **Interval options** | 10s / 30s / 60s / 2 min / 5 min |
 | **Status display** | Live status with timestamp in the panel menu |
 | **Panel icon** | Quick-access WiFi icon in the top bar (changes to reflect state) |
@@ -72,8 +73,10 @@ glib-compile-schemas "$DEST/schemas/"
 3. Under **Target Network (SSID)**, select the network you want to auto-connect to.
 4. Under **Check Interval**, choose how often to check the connection.
 5. Toggle **Only If WiFi In Range** to skip reconnect attempts when the target network isn't visible.
-6. Toggle **Show Notifications** on/off as preferred.
-7. The extension will automatically reconnect whenever you drop off that network.
+6. Toggle **Auto Restart WiFi Radio** to enable/disable automatic radio restart on persistent failures.
+7. Under **Restart Threshold**, choose how many consecutive failures trigger a radio restart (1 / 2 / 3 / 5 / 10).
+8. Toggle **Show Notifications** on/off as preferred.
+9. The extension will automatically reconnect whenever you drop off that network.
 
 ### Icon States
 
@@ -82,6 +85,7 @@ glib-compile-schemas "$DEST/schemas/"
 | 🔄 Sync icon | Monitoring active, connected |
 | ⏸ Pause icon | Auto reconnect is disabled |
 | 📡 No-signal icon | Target network not in range |
+| 🔃 Reboot icon | WiFi radio is restarting |
 | ❌ Error icon | Connection attempt failed |
 
 ---
@@ -91,7 +95,7 @@ glib-compile-schemas "$DEST/schemas/"
 Every configured interval, the extension:
 
 1. **Checks if enabled** — if disabled, does nothing.
-2. **Checks current connection** — if already connected to the target, does nothing.
+2. **Checks current connection** — if already connected to the target, resets the failure counter.
 3. **Checks availability** (if "Only If WiFi In Range" is on) — runs:
    ```
    nmcli -t -f SSID device wifi list --rescan auto
@@ -101,6 +105,15 @@ Every configured interval, the extension:
    ```
    nmcli connection up <target-ssid>
    ```
+5. **Tracks failures** — if the connection attempt fails, increments a counter.
+6. **Restarts WiFi radio** (if "Auto Restart WiFi Radio" is on and the failure count reaches the threshold) — runs:
+   ```
+   nmcli radio wifi off
+   # waits 2 seconds
+   nmcli radio wifi on
+   # waits 5 seconds, then retries connection
+   ```
+   The failure counter resets after a restart.
 
 This uses your already-saved credentials — no passwords are stored by the extension.
 
@@ -118,6 +131,8 @@ Settings are persisted via GSettings at:
 | `show-notifications` | bool | `true` | Show desktop notifications |
 | `enabled` | bool | `true` | Enable/disable auto reconnect |
 | `check-availability` | bool | `true` | Check if WiFi is in range before reconnecting |
+| `auto-restart-nm` | bool | `true` | Auto restart WiFi radio after threshold failures |
+| `restart-threshold` | int | `3` | Consecutive failures before restarting WiFi radio |
 
 You can also read/write them via CLI:
 ```bash

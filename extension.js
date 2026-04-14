@@ -63,9 +63,10 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
     _init(settings) {
         super._init(0.0, 'WiFi Auto Reconnect');
 
-        this._settings = settings;
-        this._timer    = null;
-        this._ssidList = [];
+        this._settings  = settings;
+        this._timer     = null;
+        this._ssidList  = [];
+        this._failCount = 0;
 
         this._icon = new St.Icon({
             icon_name:   'emblem-synchronizing-symbolic',
@@ -166,6 +167,45 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
             this._settings.set_boolean('check-availability', item.state);
         });
         this.menu.addMenuItem(this._availabilityToggle);
+
+        // ── Auto Restart NM toggle ──
+        this._restartNmToggle = new PopupMenu.PopupSwitchMenuItem(
+            'Auto Restart WiFi Radio',
+            this._settings.get_boolean('auto-restart-nm')
+        );
+        this._restartNmToggle.connect('toggled', (item) => {
+            this._settings.set_boolean('auto-restart-nm', item.state);
+        });
+        this.menu.addMenuItem(this._restartNmToggle);
+
+        // ── Restart Threshold submenu ──
+        let thresholdLabel = new PopupMenu.PopupMenuItem('Restart Threshold:', { reactive: false });
+        thresholdLabel.label.style = 'font-size: 0.85em; color: #aaaaaa;';
+        this.menu.addMenuItem(thresholdLabel);
+
+        let currentThreshold = this._settings.get_int('restart-threshold');
+        this._thresholdSubMenu = new PopupMenu.PopupSubMenuMenuItem(
+            `After ${currentThreshold} failures`
+        );
+        this.menu.addMenuItem(this._thresholdSubMenu);
+
+        const thresholds = [
+            { label: 'After 1 failure',   value: 1  },
+            { label: 'After 2 failures',  value: 2  },
+            { label: 'After 3 failures',  value: 3  },
+            { label: 'After 5 failures',  value: 5  },
+            { label: 'After 10 failures', value: 10 },
+        ];
+        for (let opt of thresholds) {
+            let item = new PopupMenu.PopupMenuItem(opt.label);
+            item.connect('activate', () => {
+                this._settings.set_int('restart-threshold', opt.value);
+                this._thresholdSubMenu.label.text = opt.label;
+            });
+            this._thresholdSubMenu.menu.addMenuItem(item);
+        }
+
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
 
         this._notifToggle = new PopupMenu.PopupSwitchMenuItem(
             'Show Notifications',
@@ -301,6 +341,7 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
         // Accept either a match by connection profile name OR SSID
 
         if (current.connection === target || current.ssid === target) {
+            this._failCount = 0;
             this._updateStatus(`✅ Connected to ${target}`);
             this._icon.icon_name = 'emblem-synchronizing-symbolic';
             return;
@@ -331,20 +372,27 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
             await new Promise(res => setTimeout(res, 2500));
             let newCurrent = await this._getCurrentSSIDandConnection();
             if (newCurrent.connection === target || newCurrent.ssid === target) {
+                this._failCount = 0;
                 this._updateStatus(`✅ Connected to ${target}`);
                 this._icon.icon_name = 'emblem-synchronizing-symbolic';
                 if (this._settings.get_boolean('show-notifications'))
                     this._notify('WiFi Auto Reconnect', `Connected to "${target}".`);
             } else {
-                this._updateStatus(`❌ Failed to connect to ${target}`);
+                this._failCount++;
+                let threshold = Math.max(1, this._settings.get_int('restart-threshold'));
+                this._updateStatus(`❌ Failed (${this._failCount}/${threshold}) to connect to ${target}`);
                 this._icon.icon_name = 'dialog-error-symbolic';
                 if (this._settings.get_boolean('show-notifications'))
-                    this._notify('WiFi Auto Reconnect', `Failed to connect to "${target}".`);
+                    this._notify('WiFi Auto Reconnect', `Failed to connect to "${target}" (attempt ${this._failCount}/${threshold}).`);
+                await this._maybeRestartWifiRadio(target);
             }
         } catch (e) {
             console.error('WiFiReconnect: nmcli up failed', e);
-            this._updateStatus(`❌ Error connecting`);
+            this._failCount++;
+            let threshold = Math.max(1, this._settings.get_int('restart-threshold'));
+            this._updateStatus(`❌ Error connecting (${this._failCount}/${threshold})`);
             this._icon.icon_name = 'dialog-error-symbolic';
+            await this._maybeRestartWifiRadio(target);
         }
     }
 
@@ -357,6 +405,65 @@ class WiFiReconnectIndicator extends PanelMenu.Button {
 
     _notify(title, body) {
         try { Main.notify(title, body); } catch (_) {}
+    }
+
+    /**
+     * If auto-restart is enabled and the failure count has reached the threshold,
+     * restart the WiFi radio by cycling `nmcli radio wifi off` then `on`.
+     * This clears internal NM state and often fixes stubborn connection issues.
+     */
+    async _maybeRestartWifiRadio(target) {
+        if (!this._settings.get_boolean('auto-restart-nm'))
+            return;
+
+        let threshold = Math.max(1, this._settings.get_int('restart-threshold'));
+        if (this._failCount < threshold)
+            return;
+
+        this._failCount = 0;
+        this._updateStatus(`🔃 Restarting WiFi radio…`);
+        this._icon.icon_name = 'system-reboot-symbolic';
+
+        if (this._settings.get_boolean('show-notifications'))
+            this._notify('WiFi Auto Reconnect',
+                `${threshold} consecutive failures. Restarting WiFi radio…`);
+
+        try {
+            console.log('WiFiReconnect: Restarting WiFi radio after threshold reached');
+            await execCommand(['nmcli', 'radio', 'wifi', 'off']);
+            // Wait for the radio to fully power down
+            await new Promise(res => setTimeout(res, 2000));
+            await execCommand(['nmcli', 'radio', 'wifi', 'on']);
+            // Wait for the radio to come back up and scan
+            await new Promise(res => setTimeout(res, 5000));
+
+            this._updateStatus(`🔃 WiFi radio restarted — retrying…`);
+
+            // Attempt one more reconnect after the restart
+            try {
+                await execCommand(['nmcli', 'connection', 'up', target]);
+                await new Promise(res => setTimeout(res, 3000));
+                let postRestart = await this._getCurrentSSIDandConnection();
+                if (postRestart.connection === target || postRestart.ssid === target) {
+                    this._updateStatus(`✅ Connected to ${target} after radio restart`);
+                    this._icon.icon_name = 'emblem-synchronizing-symbolic';
+                    if (this._settings.get_boolean('show-notifications'))
+                        this._notify('WiFi Auto Reconnect',
+                            `Connected to "${target}" after WiFi radio restart.`);
+                } else {
+                    this._updateStatus(`❌ Still failed after radio restart`);
+                    this._icon.icon_name = 'dialog-error-symbolic';
+                }
+            } catch (retryErr) {
+                console.error('WiFiReconnect: Post-restart reconnect failed', retryErr);
+                this._updateStatus(`❌ Still failed after radio restart`);
+                this._icon.icon_name = 'dialog-error-symbolic';
+            }
+        } catch (e) {
+            console.error('WiFiReconnect: Failed to restart WiFi radio', e);
+            this._updateStatus(`❌ Failed to restart WiFi radio`);
+            this._icon.icon_name = 'dialog-error-symbolic';
+        }
     }
 
     _startTimer() {
